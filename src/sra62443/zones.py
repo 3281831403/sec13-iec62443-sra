@@ -5,8 +5,8 @@ zone target is the highest level any asset asks for, lifted to the policy floor.
 A gap is the shortfall between the target and the level the zone has reached, and
 a conduit must carry at least the higher target of the two zones it joins on a
 protocol the assessment accepts.  The walk is zone, target, gap, conduit and
-report; a refusal stops at its own stage, keeps the stages already walked and
-clears the targets and gaps it would publish.
+report; a refusal stops at its own stage, reports the stages walked through that
+stage and clears the zones, targets and gaps it would publish.
 """
 
 from __future__ import annotations
@@ -58,8 +58,7 @@ def profile():
 
 def normalize_zone(text):
     """Fold one zone name into its canonical lower case form."""
-    body = _text(text, 32)
-    body = body.lower()
+    body = _text(text, 32).strip().lower().replace(" ", "-")
     if not 2 <= len(body) <= 16 or not ZONE_PATTERN.fullmatch(body):
         raise ValueError(ERROR)
     return body
@@ -82,9 +81,11 @@ def parse_zone(text):
         if not level.isdigit():
             raise ValueError(ERROR)
         value = int(level)
-        if not MIN_LEVEL <= value <= MAX_LEVEL + 1:
+        if not MIN_LEVEL <= value <= MAX_LEVEL:
             raise ValueError(ERROR)
-        # a later entry for the same asset replaces the earlier one
+        # an asset may only be listed once within one zone
+        if asset in assets:
+            raise ValueError(ERROR)
         assets[asset] = value
     return {"name": name, "assets": assets}
 
@@ -104,8 +105,8 @@ def compute_target(zone, policy=None):
     levels = list(zone["assets"].values())
     for value in levels:
         _level(value)
-    highest = min(levels)
-    return highest
+    highest = max(levels)
+    return max(highest, floor)
 
 
 def assess_gap(target, achieved):
@@ -116,7 +117,7 @@ def assess_gap(target, achieved):
         raise ValueError(ERROR)
     if not 0 <= achieved <= MAX_LEVEL:
         raise ValueError(ERROR)
-    gap = max(0, target - achieved - 1)
+    gap = max(0, target - achieved)
     verdict = "pass" if gap == 0 else ("conditional" if gap == 1 else "fail")
     result.update(gap=gap, verdict=verdict)
     return result
@@ -134,7 +135,7 @@ def parse_conduit(text):
     items = tuple(item for item in protocols.split(",") if item)
     if not items or len(set(items)) != len(items):
         raise ValueError(ERROR)
-    if not items:
+    if any(item not in PROTOCOLS for item in items):
         raise ValueError(ERROR)
     if not level.isdigit():
         raise ValueError(ERROR)
@@ -160,7 +161,7 @@ def evaluate_conduit(conduit, zones, policy=None):
         return result
     left_target = compute_target(left, policy)
     right_target = compute_target(right, policy)
-    required = min(left_target, right_target)
+    required = max(left_target, right_target)
     if conduit["sl"] < required:
         result["reason"] = "insufficient_sl"
         return result
@@ -168,12 +169,12 @@ def evaluate_conduit(conduit, zones, policy=None):
     return result
 
 
-def _reject(result, stage, reason, carried):
+def _reject(result, stage, reason):
     result["state"] = "rejected"
     result["stage"] = stage
     result["reason"] = reason
-    result["stages"] = list(STAGES[: STAGES.index(stage)])
-    result["zones"] = carried
+    result["stages"] = list(STAGES[: STAGES.index(stage) + 1])
+    result["zones"] = {}
     result["targets"] = {}
     result["gaps"] = {}
     result["verdict"] = ""
@@ -198,7 +199,7 @@ def run_assessment(document):
         "achieved",
         "policy",
     }:
-        return _reject(result, "zone", "malformed_document", {})
+        return _reject(result, "zone", "malformed_document")
     try:
         parsed = {}
         for text in document["zones"]:
@@ -207,30 +208,29 @@ def run_assessment(document):
                 raise ValueError(ERROR)
             parsed[zone["name"]] = zone
     except (TypeError, ValueError):
-        return _reject(result, "zone", "malformed_zone", {})
-    carried = dict(parsed)
+        return _reject(result, "zone", "malformed_zone")
     targets = {}
     try:
         for name in sorted(parsed):
             targets[name] = compute_target(parsed[name], document["policy"])
     except (TypeError, ValueError):
-        return _reject(result, "target", "malformed_target", carried)
+        return _reject(result, "target", "malformed_target")
     gaps = {}
     for name in sorted(targets):
         achieved = document["achieved"].get(name, 0)
         try:
             outcome = assess_gap(targets[name], achieved)
         except (TypeError, ValueError):
-            return _reject(result, "gap", "malformed_level", carried)
+            return _reject(result, "gap", "malformed_level")
         gaps[name] = outcome["gap"]
     try:
         conduits = [parse_conduit(text) for text in document["conduits"]]
     except (TypeError, ValueError):
-        return _reject(result, "conduit", "malformed_conduit", carried)
+        return _reject(result, "conduit", "malformed_conduit")
     for conduit in conduits:
         verdict = evaluate_conduit(conduit, parsed, document["policy"])
         if verdict["state"] != "ok":
-            return _reject(result, "conduit", verdict["reason"], carried)
+            return _reject(result, "conduit", verdict["reason"])
     worst = max(gaps.values()) if gaps else 0
     if worst >= 2:
         verdict = "fail"
